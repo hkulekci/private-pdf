@@ -20,7 +20,16 @@ export class View {
   /** Monotonic id used to link an image draggable to its "all pages" preview ghosts. */
   private ghostIdCounter = 0;
 
+  /** Handlers used by drag & drop; kept in fields since they change per loaded PDF. */
+  private canChoosePdfPrecheck: () => boolean = () => true;
+  private onPdfFileChosen: ((pdfFile: File) => Promise<void>) | null = null;
+  private validateImageBase64: ((base64: string) => boolean) | null = null;
+  private dropListenersInstalled = false;
+  /** True once a PDF is fully rendered, i.e. images can be dropped onto it. */
+  private pdfReady = false;
+
   public resetState() {
+    this.pdfReady = false;
     (document.getElementById("pages") as HTMLElement).innerHTML = "";
     (document.getElementById("pageContainer") as HTMLElement).innerHTML = "";
     (document.getElementById("overlayContainer") as HTMLElement).innerHTML = "";
@@ -32,6 +41,7 @@ export class View {
   }
 
   public enableNavButtons() {
+    this.pdfReady = true;
     (document.getElementById("pdf-file") as HTMLElement).removeAttribute(
       "disabled"
     );
@@ -255,6 +265,7 @@ export class View {
     validateBase64: (base64: string) => boolean
   ) {
     const that = this;
+    this.validateImageBase64 = validateBase64;
     const overlay = document.getElementById(
       "image-modal-overlay"
     ) as HTMLElement;
@@ -373,7 +384,9 @@ export class View {
     scale: number,
     allPages: boolean,
     position: string,
-    exceptPages: string
+    exceptPages: string,
+    /** Viewport coordinates to center the image on (used by drag & drop). */
+    dropPoint?: [number, number]
   ) {
     const that = this;
     (
@@ -444,9 +457,24 @@ export class View {
     ) as HTMLImageElement;
 
     image.onload = function () {
+      if (dropPoint != null) {
+        // Dropped images get no scale prompt, so shrink big ones to fit.
+        scale = that.fitScaleToPage(image, scale);
+        scaleInput.value = scale.toString();
+      }
       image.width = (image.naturalWidth * scale) / 100;
       image.height = (image.naturalHeight * scale) / 100;
-      that.positionDraggableAtCorner(newDraggable, image, position);
+      if (dropPoint != null && that.isPointInContent(dropPoint)) {
+        const rect = that.contentInner.getBoundingClientRect();
+        that.moveDraggableSoImageIsAt(
+          newDraggable,
+          image,
+          dropPoint[0] - rect.left - image.width / 2,
+          dropPoint[1] - rect.top - image.height / 2
+        );
+      } else {
+        that.positionDraggableAtCorner(newDraggable, image, position);
+      }
       // Mirror the image onto every other page when "all pages" is enabled.
       that.syncAllPagesGhosts(newDraggable);
       // Note that focusing scrolls the PDF page to the element.
@@ -622,6 +650,16 @@ export class View {
         break;
     }
 
+    this.moveDraggableSoImageIsAt(draggable, image, targetImgX, targetImgY);
+  }
+
+  /** Moves the draggable so its image's top-left lands at (x, y) within the content. */
+  private moveDraggableSoImageIsAt(
+    draggable: HTMLElement,
+    image: HTMLImageElement,
+    x: number,
+    y: number
+  ) {
     // The image sits inside the draggable (behind its padding), so offset the
     // draggable by that inner gap to make the image itself hit the target.
     const [imgOffsetX, imgOffsetY] = this.offsetRelativeToAncestor(
@@ -631,14 +669,161 @@ export class View {
     const deltaX = imgOffsetX - draggable.offsetLeft;
     const deltaY = imgOffsetY - draggable.offsetTop;
 
-    draggable.style.left = `${targetImgX - deltaX}px`;
-    draggable.style.top = `${targetImgY - deltaY}px`;
+    draggable.style.left = `${x - deltaX}px`;
+    draggable.style.top = `${y - deltaY}px`;
+  }
+
+  /** Returns `scale` (%), reduced if needed so the image spans at most half the page width. */
+  private fitScaleToPage(image: HTMLImageElement, scale: number): number {
+    const page = this.currentPageElement();
+    if (page == null || !image.naturalWidth) {
+      return scale;
+    }
+    const maxWidth = page.offsetWidth / 2;
+    const width = (image.naturalWidth * scale) / 100;
+    if (width <= maxWidth) {
+      return scale;
+    }
+    return Math.max(1, Math.floor((maxWidth / image.naturalWidth) * 100));
+  }
+
+  /** Whether the viewport point lies over the scrollable PDF content area. */
+  private isPointInContent(point: [number, number]): boolean {
+    const rect = this.content.getBoundingClientRect();
+    return (
+      point[0] >= rect.left &&
+      point[0] <= rect.right &&
+      point[1] >= rect.top &&
+      point[1] <= rect.bottom
+    );
+  }
+
+  /**
+   * Lets the user drop files anywhere on the window: a PDF gets opened, PNG and
+   * JPEG images get placed on the open PDF where they were dropped.
+   */
+  private installDropListeners() {
+    if (this.dropListenersInstalled) {
+      return;
+    }
+    this.dropListenersInstalled = true;
+
+    const that = this;
+    const dropOverlay = document.getElementById("drop-overlay") as HTMLElement;
+    let dragDepth = 0;
+    // Dragging something that is already on the page (e.g. an inserted image)
+    // must not be treated as a file drop.
+    let internalDrag = false;
+
+    const hasFiles = function (event: DragEvent): boolean {
+      return (
+        !internalDrag &&
+        Array.from(event.dataTransfer?.types ?? []).includes("Files")
+      );
+    };
+    const hideOverlay = function () {
+      dragDepth = 0;
+      dropOverlay.setAttribute("hidden", "true");
+    };
+
+    window.addEventListener("dragstart", () => (internalDrag = true));
+    window.addEventListener("dragend", () => (internalDrag = false));
+
+    window.addEventListener("dragenter", function (event: DragEvent) {
+      if (!hasFiles(event)) {
+        return;
+      }
+      event.preventDefault();
+      dragDepth++;
+      dropOverlay.removeAttribute("hidden");
+    });
+    window.addEventListener("dragover", function (event: DragEvent) {
+      if (!hasFiles(event)) {
+        return;
+      }
+      // Required for the drop event to fire (and to stop the browser from
+      // navigating to the dropped file).
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+    });
+    window.addEventListener("dragleave", function (event: DragEvent) {
+      if (!hasFiles(event)) {
+        return;
+      }
+      dragDepth--;
+      if (dragDepth <= 0) {
+        hideOverlay();
+      }
+    });
+    window.addEventListener("drop", function (event: DragEvent) {
+      if (!hasFiles(event)) {
+        return;
+      }
+      event.preventDefault();
+      hideOverlay();
+      that.handleDroppedFiles(Array.from(event.dataTransfer?.files ?? []), [
+        event.clientX,
+        event.clientY,
+      ]);
+    });
+  }
+
+  private handleDroppedFiles(files: File[], dropPoint: [number, number]) {
+    const pdfFile = files.find(
+      (file) =>
+        file.type === "application/pdf" ||
+        file.name.toLowerCase().endsWith(".pdf")
+    );
+    if (pdfFile != null) {
+      if (this.onPdfFileChosen != null && this.canChoosePdfPrecheck()) {
+        this.onPdfFileChosen(pdfFile);
+      }
+      return;
+    }
+
+    const imageFiles = files.filter(
+      (file) => file.type === "image/png" || file.type === "image/jpeg"
+    );
+    if (imageFiles.length == 0) {
+      alert("Only PDF files and PNG or JPEG images can be dropped here.");
+      return;
+    }
+    const validateBase64 = this.validateImageBase64;
+    if (!this.pdfReady || validateBase64 == null) {
+      alert("Open a PDF first, then drop the image onto it.");
+      return;
+    }
+    const imageModal = document.getElementById("image-modal-overlay");
+    imageModal?.setAttribute("hidden", "true");
+
+    imageFiles.forEach((file, index) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const base64 = reader.result as string | null;
+        if (base64 == null || !validateBase64(base64)) {
+          console.log("Invalid image format: must be either PNG or JPEG.");
+          return;
+        }
+        // Fan out several images dropped at once so they don't fully overlap.
+        this.insertImageOverlay(base64, 100, false, "center", "", [
+          dropPoint[0] + index * 20,
+          dropPoint[1] + index * 20,
+        ]);
+      };
+      reader.readAsDataURL(file);
+    });
   }
 
   public setOnPdfFileChosenListener(
     canChoosePdfPrecheck: () => boolean,
     onPdfFileChosen: (pdfFile: File) => Promise<void>
   ) {
+    this.canChoosePdfPrecheck = canChoosePdfPrecheck;
+    this.onPdfFileChosen = onPdfFileChosen;
+    this.installDropListeners();
+
     const pdfInput = document.getElementById(
       "pdf-file-input"
     ) as HTMLInputElement;

@@ -330,6 +330,27 @@
         padding: 15px;
         border-radius: 15px;
       }
+      #drop-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: rgba(75, 0, 130, 0.25);
+        border: 4px dashed indigo;
+        box-sizing: border-box;
+        pointer-events: none;
+      }
+      #drop-overlay[hidden] {
+        display: none;
+      }
+      #drop-overlay-inner {
+        background: #f9f9f9;
+        padding: 15px 25px;
+        border-radius: 15px;
+        font-size: 18px;
+      }
       #top-bar {
         display: flex;
         justify-content: space-between;
@@ -503,11 +524,14 @@
     <div id="empty-state">
       <div id="empty-state-inner">
         <a href="#" onclick="document.getElementById('pdf-file-input').click()"
-          >Pick a PDF file to modify.</a
-        >
-        Don't worry, it doesn't get uploaded anywhere - it all runs in your
+          >Pick a PDF file to modify</a
+        >, or drag and drop one here. Don't worry, it doesn't get uploaded anywhere - it all runs in your
         browser!
       </div>
+    </div>
+
+    <div id="drop-overlay" hidden>
+      <div id="drop-overlay-inner">Drop a PDF to open it, or an image to insert it</div>
     </div>
 
     <div id="image-modal-overlay" class="modal-overlay" hidden>
